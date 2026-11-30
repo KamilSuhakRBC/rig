@@ -26,8 +26,8 @@
 hl.monitor({
     output   = "eDP-1",
     mode     = "1920x1080@60",
-    position = "384x1152",
-    scale    = 1.5,
+    position = "304x1152",
+    scale    = 1.333333,
 })
 hl.monitor({
     output   = "HDMI-A-1",
@@ -51,12 +51,9 @@ hl.monitor({
 
 hl.on("hyprland.start", function ()
     hl.exec_cmd("dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP")
-    hl.exec_cmd("/usr/lib/polkit-gnome/polkit-gnome-authentication-agent-1")
-    hl.exec_cmd("waybar")
-    hl.exec_cmd("mako")
+    hl.exec_cmd("qs -p ~/.config/quickshell")
     hl.exec_cmd("hypridle")
     hl.exec_cmd("hyprpaper")
-    hl.exec_cmd("swayosd-server")
     hl.exec_cmd("clipse -listen")
 end)
 
@@ -67,8 +64,10 @@ end)
 
 -- See https://wiki.hypr.land/configuring/core/environment-variables/
 
+hl.env("XCURSOR_THEME", "Qogir-cursors")
 hl.env("XCURSOR_SIZE", "24")
 hl.env("HYPRCURSOR_SIZE", "24")
+hl.env("QT_QPA_PLATFORMTHEME", "qt6ct")
 
 
 -----------------------
@@ -322,10 +321,10 @@ hl.window_rule({
 -- })
 
 hl.layer_rule({
-    name      = "rofi-anim",
-    match     = { namespace = "^rofi$" },
-    animation = "slide top",
-    blur      = false,
+    name         = "quickshell-blur",
+    match        = { namespace = "^quickshell" },
+    blur         = true,
+    ignore_alpha = 0.2,
 })
 -- overlayLayerRule:set_enabled(false)
 

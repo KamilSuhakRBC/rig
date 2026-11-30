@@ -1,0 +1,1449 @@
+import QtQuick
+import QtQuick.Layouts
+import Quickshell
+import Quickshell.Io
+import Quickshell.Hyprland
+import "components"
+import "dock"
+import "dock/DockDetectors.js" as Detectors
+
+Scope {
+    id: dockScope
+
+    property bool open: false
+    property bool animOpen: false
+    property bool openedByEdge: false
+    property string query: ""
+    property int selectedIndex: 0
+    property int agyTabIdx: 0 // 0 = agy, 1 = ask
+    property string briefSource: "all" // "all" | "arch" | "deepmind" | "poe2"
+
+    // Target screen: bottomScreen for edge-hover, focusedScreen for keyboard
+    property var targetScreen: bottomScreen
+
+    // Dynamic backend caches
+    property var hiddenIds: ({})
+    property var cbEntries: []
+    property var agyData: ({ agy: [], ask: [] })
+    property var wsEntries: []
+    property var noteEntries: []
+    property var wpData: ({ current: "", paused: false, wallpapers: [] })
+    property var briefEntries: []
+    property bool briefLoading: false
+
+    // Math scratchpad state
+    property var mathStrokes: []
+    property var mathCurStroke: []
+    property bool mathSolving: false
+    property string mathExpr: ""
+    property string mathResult: ""
+    property string mathSteps: ""
+    property string mathError: ""
+    property bool mathCopied: false
+
+    // Inline Ask / Shell / Grab state
+    property string askOutput: ""
+    property string askQuestion: ""
+    property bool askLoading: false
+    property bool askCopied: false
+    property bool calcCopied: false
+    property string noteSavedMsg: ""
+
+    // Grab state
+    property string grabImagePath: ""
+    property int grabWidth: 0
+    property int grabHeight: 0
+    property int grabRev: 0
+    property var grabColors: []
+    property string grabCopiedColor: ""
+
+    signal openMath()
+    signal openBriefing()
+    signal openLock()
+    signal openOverview()
+    signal openBarPopover(string name)
+    signal mathRepaintRequested()
+    signal mathCaptureRequested()
+
+    readonly property var bottomScreen: {
+        var mons = Hyprland.monitors ? Hyprland.monitors.values : []
+        var bestMon = null
+        var maxBottom = -1
+        for (var i = 0; i < mons.length; i++) {
+            var m = mons[i]
+            if (!m) continue
+            var sc = m.scale && m.scale > 0 ? m.scale : 1.0
+            var b = m.y + (m.height / sc)
+            if (b > maxBottom) {
+                maxBottom = b
+                bestMon = m
+            }
+        }
+        if (bestMon) {
+            var matched = Quickshell.screens.find(s => s.name === bestMon.name)
+            if (matched) return matched
+        }
+        return Quickshell.screens[0]
+    }
+
+    readonly property var focusedScreen: {
+        if (Hyprland.focusedMonitor) {
+            var matched = Quickshell.screens.find(s => s.name === Hyprland.focusedMonitor.name)
+            if (matched) return matched
+        }
+        return bottomScreen
+    }
+
+    // Pre-indexed, filtered & sorted desktop apps (rebuilt only when DesktopEntries or hiddenIds change)
+    readonly property var cachedApps: {
+        var apps = DesktopEntries.applications ? DesktopEntries.applications.values : []
+        var list = []
+        for (var i = 0; i < apps.length; i++) {
+            var a = apps[i]
+            if (isHiddenApp(a)) continue
+            list.push({
+                label: a.name || "",
+                sublabel: a.genericName || "App",
+                searchText: ((a.name || "") + " " + (a.genericName || "") + " " + (a.keywords || "")).toLowerCase(),
+                icon: a.icon || "",
+                appEntry: a
+            })
+        }
+        list.sort(function(x, y) { return x.label.localeCompare(y.label) })
+        return list
+    }
+
+    readonly property var slashCommands: [
+        { cmd: "/grab",     desc: "Region capture -> OCR / Ask / Colors", glyph: "󰩭", accent: Theme.cyan,   needsArg: false, instant: false },
+        { cmd: "/vs",       desc: "VS Code profile tiles",               glyph: "󰨞", accent: Theme.cyan,   needsArg: false, instant: false },
+        { cmd: "/cb",       desc: "Clipboard history",                   glyph: "󰅌", accent: Theme.mint,   needsArg: false, instant: false },
+        { cmd: "/agy",      desc: "Antigravity / ask sessions",          glyph: "󰚩", accent: Theme.violet, needsArg: false, instant: false },
+        { cmd: "/ask",      desc: "Ask Gemini AI inline",                glyph: "󰭹", accent: Theme.cyan,   needsArg: true,  instant: false },
+        { cmd: "/win",      desc: "Switch or close open windows",        glyph: "󰖲", accent: Theme.amber,  needsArg: false, instant: false },
+        { cmd: "/n",        desc: "Search notes or Ctrl+Enter -> inbox", glyph: "󰎜", accent: Theme.mint,   needsArg: true,  instant: false },
+        { cmd: "/ws",       desc: "Open workset",                        glyph: "󰉋", accent: Theme.amber,  needsArg: false, instant: false },
+        { cmd: "/wp",       desc: "Rotate or pick wallpaper",            glyph: "󰸉", accent: Theme.violet, needsArg: false, instant: false },
+        { cmd: "/math",     desc: "Math doodle scratchpad",              glyph: "󰃬", accent: Theme.cyan,   needsArg: false, instant: false },
+        { cmd: "/brief",    desc: "News & RSS briefing",                 glyph: "󰖟", accent: Theme.mint,   needsArg: false, instant: false },
+        { cmd: "/overview", desc: "Workspace overview",                  glyph: "󰖲", accent: Theme.amber,  needsArg: false, instant: true },
+        { cmd: "/lock",     desc: "Lock screen",                         glyph: "󰌾", accent: Theme.coral,  needsArg: false, instant: true },
+        { cmd: "/update",   desc: "Update system (aur-safe)",            glyph: "󰚰", accent: Theme.mint,   needsArg: false, instant: true }
+    ]
+
+    readonly property var vsProfiles: [
+        { label: "Python",  info: "Python",  glyph: "", accent: Theme.cyan },
+        { label: "Typst",   info: "Typst",   glyph: "󰈙", accent: Theme.mint },
+        { label: "Rust",    info: "Rust",    glyph: "", accent: Theme.amber },
+        { label: "C++",     info: "C++",     glyph: "", accent: Theme.coral },
+        { label: "Flutter", info: "Flutter", glyph: "", accent: Theme.cyan },
+        { label: ".NET",    info: ".NET",    glyph: "󰪮", accent: Theme.violet },
+        { label: "Web",     info: "Web",     glyph: "󰖟", accent: Theme.mint }
+    ]
+
+    readonly property var detectedInfo: {
+        var trimmed = query.trim()
+        if (trimmed === "" || trimmed.indexOf("/") === 0 || trimmed.indexOf("!") === 0) return null
+        if (trimmed.indexOf("#") === 0 && !/^#([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) return null
+        return Detectors.detect(trimmed)
+    }
+
+    // Parse query into { mode, filter }
+    readonly property var parsedQuery: {
+        var trimmed = query.trim()
+        if (trimmed === "") return { mode: "idle", filter: "" }
+
+        if (detectedInfo !== null) return { mode: "detect", filter: trimmed }
+
+        if (trimmed.indexOf("#") === 0) {
+            return { mode: "apps", filter: trimmed.slice(1).trim().toLowerCase() }
+        }
+
+        if (trimmed.indexOf("!") === 0) {
+            return { mode: "shell", filter: trimmed.slice(1).trim() }
+        }
+
+        if (trimmed.indexOf("/") === 0) {
+            var sp = trimmed.indexOf(" ")
+            var verb = (sp === -1 ? trimmed : trimmed.slice(0, sp)).toLowerCase()
+            var arg = sp === -1 ? "" : trimmed.slice(sp + 1).trim()
+            if (verb === "/grab" || verb === "/ocr") return { mode: "grab", filter: arg }
+            if (verb === "/vs" || verb === "/code") return { mode: "vs", filter: arg.toLowerCase() }
+            if (verb === "/cb" || verb === "/clip") return { mode: "cb", filter: arg.toLowerCase() }
+            if (verb === "/agy") return { mode: "agy", filter: arg.toLowerCase() }
+            if (verb === "/ask") return { mode: "ask", filter: arg }
+            if (verb === "/win" || verb === "/w") return { mode: "win", filter: arg.toLowerCase() }
+            if (verb === "/n" || verb === "/note" || verb === "/notes") return { mode: "note", filter: arg }
+            if (verb === "/ws") return { mode: "ws", filter: arg.toLowerCase() }
+            if (verb === "/wp" || verb === "/wall" || verb === "/wallpaper") return { mode: "wp", filter: arg.toLowerCase() }
+            if (verb === "/math") return { mode: "math", filter: arg }
+            if (verb === "/brief" || verb === "/news") return { mode: "brief", filter: arg.toLowerCase() }
+            return { mode: "commands", filter: trimmed.toLowerCase() }
+        }
+
+        var calc = Detectors.evalCalc(trimmed)
+        if (calc !== "") return { mode: "calc", filter: calc }
+        return { mode: "search", filter: trimmed.toLowerCase() }
+    }
+
+    readonly property string activeMode: parsedQuery.mode
+    readonly property string activeFilter: parsedQuery.filter
+    readonly property bool usesListPanel: activeMode !== "vs" && activeMode !== "ask" && activeMode !== "shell" && activeMode !== "math" && activeMode !== "grab" && activeMode !== "detect" && activeMode !== "idle"
+
+    onActiveModeChanged: {
+        selectedIndex = 0
+        if (activeMode === "cb") cbProc.running = true
+        else if (activeMode === "agy") agyProc.running = true
+        else if (activeMode === "ws") wsProc.running = true
+        else if (activeMode === "note") noteProc.running = true
+        else if (activeMode === "wp") wpProc.running = true
+        else if (activeMode === "brief" && briefEntries.length === 0 && !briefLoading) {
+            refreshBrief(false)
+        }
+    }
+
+    onOpenChanged: animOpen = open
+
+    function evalCalc(expr) {
+        return Detectors.evalCalc(expr)
+    }
+
+    function triggerCopiedReset() {
+        copiedResetTimer.restart()
+    }
+
+    function refreshBrief(force) {
+        if (briefLoading) return
+        briefLoading = true
+        briefProc.command = force
+            ? ["python3", "/home/kamils/code/projects/rig/configs/bin/briefing-fetch", "--force"]
+            : ["python3", "/home/kamils/code/projects/rig/configs/bin/briefing-fetch"]
+        briefProc.running = true
+    }
+
+    function openDock(prefill, fromEdge) {
+        leaveCloseTimer.stop()
+        openedByEdge = !!fromEdge
+        targetScreen = fromEdge ? bottomScreen : focusedScreen
+        noteSavedMsg = ""
+        query = prefill || ""
+        selectedIndex = 0
+        open = true
+        focusTimer.restart()
+    }
+
+    function cancelRunningProc() {
+        if (askProc.running) {
+            askProc.signal(9)
+            askProc.running = false
+        }
+        askLoading = false
+    }
+
+    function closeDock() {
+        leaveCloseTimer.stop()
+        cancelRunningProc()
+        openedByEdge = false
+        open = false
+    }
+
+    Timer {
+        id: leaveCloseTimer
+        interval: 160
+        onTriggered: {
+            if (dockScope.open && dockScope.openedByEdge && dockScope.query.trim() === "" && !dockScope.askLoading) {
+                dockScope.closeDock()
+            }
+        }
+    }
+
+    Timer {
+        id: focusTimer
+        interval: 20
+        onTriggered: dockInput.forceActiveFocus()
+    }
+
+    Timer {
+        id: copiedResetTimer
+        interval: 1400
+        onTriggered: {
+            dockScope.askCopied = false
+            dockScope.calcCopied = false
+            dockScope.mathCopied = false
+            dockScope.grabCopiedColor = ""
+        }
+    }
+
+    IpcHandler {
+        target: "dock"
+        function toggle(): void {
+            if (dockScope.open) dockScope.closeDock()
+            else dockScope.openDock("", false)
+        }
+        function openCmd(prefill: string): void {
+            dockScope.openDock(prefill || "", false)
+        }
+    }
+
+    function isHiddenApp(app) {
+        if (!app || app.noDisplay) return true
+        var id = String(app.id || "").toLowerCase()
+        var name = String(app.name || "").toLowerCase()
+        if (hiddenIds[id] || hiddenIds[id + ".desktop"]) return true
+        var blocked = ["btop", "micro", "firewall-config", "avahi-discover", "bssh", "bvnc", "cmake-gui", "nm-connection-editor", "vim"]
+        for (var i = 0; i < blocked.length; i++) {
+            var b = blocked[i]
+            if (id === b || id === (b + ".desktop") || name === b) return true
+        }
+        return false
+    }
+
+    Process {
+        id: hiddenAppsProc
+        command: ["/bin/sh", "-c", "grep -rl '^Hidden=true' ~/.local/share/applications/*.desktop 2>/dev/null || true"]
+        running: true
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var map = {}
+                var lines = this.text.trim().split("\n")
+                for (var i = 0; i < lines.length; i++) {
+                    var p = lines[i].trim()
+                    if (!p) continue
+                    var fname = p.split("/").pop().toLowerCase()
+                    map[fname] = true
+                    map[fname.replace(/\.desktop$/, "")] = true
+                }
+                dockScope.hiddenIds = map
+            }
+        }
+    }
+
+    function spawnCmd(args) {
+        var jsonArgs = JSON.stringify(args)
+        Qt.createQmlObject(
+            'import Quickshell.Io; Process { command: ' + jsonArgs + '; running: true }',
+            dockScope,
+            "dockSpawn"
+        )
+    }
+
+    // Data fetchers (wsProc & noteProc preload at startup for instant unified search)
+    Process {
+        id: cbProc
+        command: ["/bin/sh", "-c", "cat ~/.config/clipse/clipboard_history.json 2>/dev/null || echo '{}'"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    var data = JSON.parse(this.text)
+                    dockScope.cbEntries = (data.clipboardHistory || []).slice(0, 60)
+                } catch (e) {
+                    dockScope.cbEntries = []
+                }
+            }
+        }
+    }
+
+    Process {
+        id: agyProc
+        command: ["python3", "/home/kamils/code/projects/rig/configs/bin/agy-picker", "--json"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    dockScope.agyData = JSON.parse(this.text)
+                } catch (e) {
+                    dockScope.agyData = { agy: [], ask: [] }
+                }
+            }
+        }
+    }
+
+    Process {
+        id: wsProc
+        command: ["python3", "/home/kamils/code/projects/rig/configs/bin/workset-picker", "--list"]
+        running: true
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var out = []
+                var lines = this.text.trim().split("\n")
+                for (var i = 0; i < lines.length; i++) {
+                    if (!lines[i]) continue
+                    var parts = lines[i].split("\t")
+                    out.push({ name: parts[0] || "", label: parts[1] || parts[0] || "" })
+                }
+                dockScope.wsEntries = out
+            }
+        }
+    }
+
+    Process {
+        id: noteProc
+        command: ["/bin/sh", "-c", "ls -t ~/notes/raw/*.md 2>/dev/null | head -n 40"]
+        running: true
+        stdout: StdioCollector {
+            onStreamFinished: {
+                var out = []
+                var lines = this.text.trim().split("\n")
+                for (var i = 0; i < lines.length; i++) {
+                    var p = lines[i].trim()
+                    if (!p) continue
+                    var base = p.split("/").pop().replace(/\.md$/, "")
+                    out.push({ name: base, path: p })
+                }
+                dockScope.noteEntries = out
+            }
+        }
+    }
+
+    Process {
+        id: wpProc
+        command: ["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "status", "--json"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    dockScope.wpData = JSON.parse(this.text)
+                } catch (e) {
+                    dockScope.wpData = { current: "", paused: false, wallpapers: [] }
+                }
+            }
+        }
+    }
+
+    Process {
+        id: briefProc
+        stdout: StdioCollector {
+            onStreamFinished: {
+                dockScope.briefLoading = false
+                try {
+                    var parsed = JSON.parse(this.text)
+                    dockScope.briefEntries = parsed.items || []
+                } catch (e) {}
+            }
+        }
+    }
+
+    Process {
+        id: mathSolveProc
+        command: ["math-solve", "/tmp/qs-dock-doodle.png"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                dockScope.mathSolving = false
+                try {
+                    var data = JSON.parse(this.text)
+                    dockScope.mathExpr = data.expression || ""
+                    dockScope.mathResult = data.result || ""
+                    dockScope.mathSteps = data.steps || ""
+                    dockScope.mathError = data.error || ""
+                } catch (e) {
+                    dockScope.mathError = "Invalid solver response"
+                }
+            }
+        }
+    }
+
+    Process {
+        id: grabCaptureProc
+        command: ["python3", "/home/kamils/code/projects/rig/configs/bin/grab-helper", "capture"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    var data = JSON.parse(this.text)
+                    if (data.ok) {
+                        dockScope.grabImagePath = data.path || "/tmp/qs-grab.png"
+                        dockScope.grabWidth = data.width || 0
+                        dockScope.grabHeight = data.height || 0
+                        dockScope.grabColors = data.colors || []
+                        dockScope.grabRev += 1
+                        dockScope.askOutput = ""
+                        dockScope.openDock("/grab ", false)
+                    }
+                } catch (e) {}
+            }
+        }
+    }
+
+    Process {
+        id: askProc
+        property int lastExitCode: 0
+        onExited: (code, status) => {
+            lastExitCode = code
+        }
+        stdout: StdioCollector {
+            onStreamFinished: {
+                dockScope.askLoading = false
+                var cleaned = (this.text || "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trim()
+                if (askProc.lastExitCode === 124) {
+                    cleaned = (cleaned ? cleaned + "\n\n" : "") + "[Timed out after 12s — use !!cmd to run interactively in Ghostty]"
+                }
+                dockScope.askOutput = cleaned || "(No output)"
+            }
+        }
+    }
+
+    // Filtered items for current activeMode
+    readonly property var items: {
+        var f = activeFilter
+        var fl = f.toLowerCase()
+        var out = []
+        var i = 0
+
+        if (activeMode === "vs") {
+            for (i = 0; i < vsProfiles.length; i++) {
+                var vp = vsProfiles[i]
+                if (!fl || vp.label.toLowerCase().indexOf(fl) !== -1) out.push(vp)
+            }
+            return out
+        }
+
+        if (activeMode === "cb") {
+            for (i = 0; i < cbEntries.length; i++) {
+                var ce = cbEntries[i]
+                var val = String(ce.value || "")
+                if (!fl || val.toLowerCase().indexOf(fl) !== -1) {
+                    var fp = String(ce.filePath || "")
+                    var isImg = fp !== "" && fp !== "null"
+                    out.push({
+                        label: isImg ? ("[Image] " + val) : val.replace(/\s+/g, " ").trim(),
+                        sublabel: String(ce.recorded || "").slice(11, 16),
+                        thumb: isImg ? ("file://" + fp) : "",
+                        glyph: isImg ? "" : "󰅌",
+                        accent: Theme.mint,
+                        rawItem: ce
+                    })
+                }
+            }
+            return out
+        }
+
+        if (activeMode === "agy") {
+            var arr = agyTabIdx === 1 ? (agyData.ask || []) : (agyData.agy || [])
+            for (i = 0; i < arr.length; i++) {
+                var ag = arr[i]
+                var lbl = ag.label || ""
+                if (!fl || lbl.toLowerCase().indexOf(fl) !== -1) {
+                    out.push({
+                        label: lbl,
+                        sublabel: ag.sublabel || "",
+                        glyph: ag.id === "__new__" ? "󰐕" : "󰚩",
+                        accent: agyTabIdx === 1 ? Theme.cyan : Theme.violet,
+                        agyItem: ag
+                    })
+                }
+            }
+            return out
+        }
+
+        if (activeMode === "ws") {
+            for (i = 0; i < wsEntries.length; i++) {
+                var ws = wsEntries[i]
+                if (!fl || ws.label.toLowerCase().indexOf(fl) !== -1) {
+                    out.push({
+                        label: ws.label,
+                        sublabel: "Enter: open · Alt+G: GH",
+                        glyph: "󰉋",
+                        accent: Theme.amber,
+                        wsName: ws.name
+                    })
+                }
+            }
+            return out
+        }
+
+        if (activeMode === "note") {
+            for (i = 0; i < noteEntries.length; i++) {
+                var nt = noteEntries[i]
+                if (!fl || nt.name.toLowerCase().indexOf(fl) !== -1) {
+                    out.push({
+                        label: nt.name,
+                        sublabel: "raw note",
+                        glyph: "󰠮",
+                        accent: Theme.mint,
+                        noteName: nt.name
+                    })
+                }
+            }
+            if (f.trim() !== "") {
+                out.push({
+                    label: "Append to raw/inbox.md: " + f,
+                    sublabel: "Ctrl+Enter",
+                    glyph: "󰎜",
+                    accent: Theme.cyan,
+                    inboxText: f
+                })
+            }
+            return out
+        }
+
+        if (activeMode === "wp") {
+            var curFolder = wpData.folder || "all"
+            var folders = wpData.folders || ["all"]
+            var curFav = !!wpData.currentFav
+            out.push({ label: "Next Wallpaper", sublabel: "Rotate (" + curFolder + ")", glyph: "󰒭", accent: Theme.cyan, wpAction: "next" })
+            out.push({
+                label: curFav ? "Unfavourite Current" : "Favourite Current",
+                sublabel: "Alt+F on any row · saves to favourites/",
+                glyph: curFav ? "󰓎" : "󰓒",
+                accent: curFav ? Theme.amber : Theme.mint,
+                wpAction: "favCurrent"
+            })
+            out.push({
+                label: "Theme Folder: " + curFolder,
+                sublabel: "Enter / Tab: cycle (" + folders.join(" · ") + ")",
+                glyph: "󰉋",
+                accent: Theme.violet,
+                wpAction: "cycleFolder"
+            })
+            out.push({
+                label: wpData.paused ? "Resume Auto-Rotation" : "Pause Auto-Rotation",
+                sublabel: wpData.paused ? "Paused (20m)" : "Active (20m)",
+                glyph: wpData.paused ? "󰐊" : "󰏤",
+                accent: Theme.amber,
+                wpAction: "toggle"
+            })
+            var wps = wpData.wallpapers || []
+            for (i = 0; i < wps.length; i++) {
+                var w = wps[i]
+                if (!fl || w.name.toLowerCase().indexOf(fl) !== -1) {
+                    var isCur = wpData.current === w.path
+                    var isFav = !!w.fav
+                    var sub = isFav && isCur ? "★ · Active" : (isFav ? "★" : (isCur ? "Active" : ""))
+                    out.push({
+                        label: w.name,
+                        sublabel: sub,
+                        thumb: "file://" + w.path,
+                        glyph: "",
+                        accent: isCur ? Theme.mint : (isFav ? Theme.amber : Theme.textMuted),
+                        wpAction: "set",
+                        wpPath: w.path
+                    })
+                }
+            }
+            return out
+        }
+
+        if (activeMode === "win") {
+            var wins = Hyprland.toplevels ? Hyprland.toplevels.values : []
+            for (i = 0; i < wins.length; i++) {
+                var wn = wins[i]
+                if (!wn || !wn.title) continue
+                var wsId = wn.workspace ? String(wn.workspace.id) : "?"
+                if (!fl || wn.title.toLowerCase().indexOf(fl) !== -1) {
+                    out.push({
+                        label: wn.title,
+                        sublabel: "ws " + wsId,
+                        glyph: "󰖲",
+                        accent: Theme.amber,
+                        toplevel: wn
+                    })
+                }
+            }
+            return out
+        }
+
+        if (activeMode === "brief") {
+            for (i = 0; i < briefEntries.length; i++) {
+                var bi = briefEntries[i]
+                if (briefSource !== "all" && bi.sourceId !== briefSource) continue
+                var hay = ((bi.title || "") + " " + (bi.source || "")).toLowerCase()
+                if (!fl || hay.indexOf(fl) !== -1) {
+                    out.push({
+                        label: bi.title || "",
+                        sublabel: (bi.source || bi.sourceId || "") + (bi.date ? (" · " + bi.date) : ""),
+                        glyph: "󰖟",
+                        accent: bi.sourceId === "arch" ? Theme.cyan : (bi.sourceId === "deepmind" ? Theme.mint : Theme.amber),
+                        briefUrl: bi.url || ""
+                    })
+                }
+            }
+            return out
+        }
+
+        if (activeMode === "apps") {
+            for (i = 0; i < cachedApps.length; i++) {
+                var a = cachedApps[i]
+                if (!fl || a.searchText.indexOf(fl) !== -1) {
+                    out.push({
+                        label: a.label,
+                        sublabel: a.sublabel,
+                        icon: a.icon,
+                        glyph: "",
+                        accent: Theme.cyan,
+                        appEntry: a.appEntry
+                    })
+                    if (out.length >= 30) break
+                }
+            }
+            return out
+        }
+
+        if (activeMode === "calc") {
+            return [{
+                label: "= " + f,
+                sublabel: calcCopied ? "Copied!" : "Enter to copy",
+                glyph: "󰃬",
+                accent: Theme.mint,
+                calcValue: f
+            }]
+        }
+
+        if (activeMode === "commands") {
+            for (i = 0; i < slashCommands.length; i++) {
+                var sc = slashCommands[i]
+                if (fl === "/" || (sc.cmd + " " + sc.desc).toLowerCase().indexOf(fl) !== -1) {
+                    out.push({
+                        label: sc.cmd,
+                        sublabel: sc.desc,
+                        glyph: sc.glyph,
+                        accent: sc.accent,
+                        cmdObj: sc
+                    })
+                }
+            }
+            return out
+        }
+
+        // Unified bare search: open windows -> apps -> worksets -> notes -> slash commands
+        if (activeMode === "search") {
+            var scored = []
+            var wins2 = Hyprland.toplevels ? Hyprland.toplevels.values : []
+            for (i = 0; i < wins2.length; i++) {
+                var w2 = wins2[i]
+                if (!w2 || !w2.title) continue
+                var wsScore = Detectors.fuzzyScore(fl, w2.title)
+                if (wsScore > 0) {
+                    var wsId2 = w2.workspace ? String(w2.workspace.id) : "?"
+                    scored.push({
+                        score: wsScore + 250, // rank open windows above launching new instances
+                        item: {
+                            label: w2.title,
+                            sublabel: "Window · ws " + wsId2,
+                            glyph: "󰖲",
+                            accent: Theme.amber,
+                            toplevel: w2
+                        }
+                    })
+                }
+            }
+
+            for (i = 0; i < cachedApps.length; i++) {
+                var a2 = cachedApps[i]
+                var aScore = Detectors.fuzzyScore(fl, a2.searchText)
+                if (aScore > 0) {
+                    scored.push({
+                        score: aScore + 120,
+                        item: {
+                            label: a2.label,
+                            sublabel: a2.sublabel || "App",
+                            icon: a2.icon,
+                            glyph: "",
+                            accent: Theme.cyan,
+                            appEntry: a2.appEntry
+                        }
+                    })
+                }
+            }
+
+            for (i = 0; i < wsEntries.length; i++) {
+                var ws2 = wsEntries[i]
+                var wScore = Detectors.fuzzyScore(fl, ws2.label)
+                if (wScore > 0) {
+                    scored.push({
+                        score: wScore + 80,
+                        item: {
+                            label: ws2.label,
+                            sublabel: "Workset",
+                            glyph: "󰉋",
+                            accent: Theme.amber,
+                            wsName: ws2.name
+                        }
+                    })
+                }
+            }
+
+            for (i = 0; i < noteEntries.length; i++) {
+                var nt2 = noteEntries[i]
+                var nScore = Detectors.fuzzyScore(fl, nt2.name)
+                if (nScore > 0) {
+                    scored.push({
+                        score: nScore + 40,
+                        item: {
+                            label: nt2.name,
+                            sublabel: "Obsidian raw/",
+                            glyph: "󰠮",
+                            accent: Theme.mint,
+                            noteName: nt2.name
+                        }
+                    })
+                }
+            }
+
+            for (i = 0; i < slashCommands.length; i++) {
+                var sc2 = slashCommands[i]
+                var cScore = Detectors.fuzzyScore(fl, sc2.cmd + " " + sc2.desc)
+                if (cScore > 0) {
+                    scored.push({
+                        score: cScore,
+                        item: {
+                            label: sc2.cmd,
+                            sublabel: sc2.desc,
+                            glyph: sc2.glyph,
+                            accent: sc2.accent,
+                            cmdObj: sc2
+                        }
+                    })
+                }
+            }
+
+            scored.sort(function(a, b) { return b.score - a.score })
+            var lim = Math.min(scored.length, 14)
+            for (i = 0; i < lim; i++) out.push(scored[i].item)
+            return out
+        }
+
+        return []
+    }
+
+    readonly property int tileColumns: 4
+
+    readonly property int panelWidth: {
+        if (activeMode === "vs") return 540
+        if (activeMode === "ask" || activeMode === "shell" || activeMode === "math" || activeMode === "brief" || activeMode === "grab") return 640
+        if (activeMode === "agy" || activeMode === "cb" || activeMode === "ws" || activeMode === "win" || activeMode === "detect") return 640
+        return 580
+    }
+
+    readonly property int panelHeight: {
+        if (activeMode === "idle") return 0
+        if (activeMode === "math") return 420
+        if (activeMode === "grab") {
+            if (grabImagePath === "") return 68
+            if (askLoading || askOutput !== "") return 380
+            return 184
+        }
+        if (activeMode === "detect") {
+            return (detectedInfo && detectedInfo.body) ? 260 : 76
+        }
+        if (activeMode === "ask" || activeMode === "shell") {
+            if (askLoading || askOutput !== "") return 320
+            return 84
+        }
+        if (activeMode === "vs") {
+            var rows = Math.ceil(Math.max(1, items.length) / tileColumns)
+            return Math.min(340, 20 + rows * 102)
+        }
+        if (items.length === 0) return 58
+        var headerH = ((activeMode === "agy" || activeMode === "brief" || activeMode === "note") ? 36 : 0) + 18
+        var rowH = (activeMode === "cb" || activeMode === "wp") ? 46 : 38
+        return Math.min(380, headerH + items.length * rowH)
+    }
+
+    function mathUndo() {
+        if (mathStrokes.length === 0) return
+        mathStrokes = mathStrokes.slice(0, mathStrokes.length - 1)
+        mathRepaintRequested()
+    }
+
+    function mathClear() {
+        mathStrokes = []
+        mathCurStroke = []
+        mathExpr = ""
+        mathResult = ""
+        mathSteps = ""
+        mathError = ""
+        mathRepaintRequested()
+    }
+
+    function startMathSolveProc() {
+        mathSolveProc.running = true
+    }
+
+    function mathSolveDoodle() {
+        if (mathStrokes.length === 0 || mathSolving) return
+        mathSolving = true
+        mathError = ""
+        mathCaptureRequested()
+    }
+
+    function startGrabCapture() {
+        closeDock()
+        grabCaptureTimer.restart()
+    }
+
+    Timer {
+        id: grabCaptureTimer
+        interval: 180
+        onTriggered: {
+            grabCaptureProc.running = false
+            grabCaptureProc.running = true
+        }
+    }
+
+    function runGrabOcr() {
+        if (!grabImagePath || askLoading) return
+        askQuestion = "OCR"
+        askOutput = ""
+        askLoading = true
+        askProc.lastExitCode = 0
+        askProc.command = ["python3", "/home/kamils/code/projects/rig/configs/bin/grab-helper", "ocr", grabImagePath]
+        askProc.running = true
+    }
+
+    function runGrabAsk() {
+        var q = activeFilter.trim()
+        if (!grabImagePath) {
+            startGrabCapture()
+            return
+        }
+        if (!q) {
+            runGrabOcr()
+            return
+        }
+        if (askLoading) return
+        askQuestion = "Grab: " + q
+        askOutput = ""
+        askLoading = true
+        askProc.lastExitCode = 0
+        askProc.command = ["python3", "/home/kamils/code/projects/rig/configs/bin/grab-helper", "ask", grabImagePath, q]
+        askProc.running = true
+    }
+
+    function runAsk() {
+        var q = activeFilter.trim()
+        if (!q || askLoading) return
+        askQuestion = q
+        askOutput = ""
+        askLoading = true
+        askProc.lastExitCode = 0
+        askProc.command = ["python3", "/home/kamils/code/projects/rig/configs/bin/ask-helper", "run", "--engine", "agy", "--", q]
+        askProc.running = true
+    }
+
+    function runShellCmd() {
+        var cmd = activeFilter.trim()
+        if (!cmd || askLoading) return
+        if (cmd.indexOf("!") === 0) {
+            var interactiveCmd = cmd.slice(1).trim()
+            if (!interactiveCmd) return
+            closeDock()
+            spawnCmd(["ghostty", "-e", "/bin/sh", "-c", interactiveCmd + "; printf '\\n[Press Enter to close] '; read -r _"])
+            return
+        }
+        askQuestion = "$ " + cmd
+        askOutput = ""
+        askLoading = true
+        askProc.lastExitCode = 0
+        askProc.command = ["timeout", "-k", "2", "12", "/bin/sh", "-c", "exec </dev/null; GIT_TERMINAL_PROMPT=0 " + cmd + " 2>&1"]
+        askProc.running = true
+    }
+
+    function saveQuickNote(txt) {
+        var clean = (txt !== undefined ? txt : activeFilter).trim()
+        if (!clean) return
+        var now = new Date()
+        var stamp = Qt.formatDateTime(now, "yyyy-MM-dd HH:mm")
+        var line = "- **" + stamp + "** — " + clean
+        spawnCmd(["/bin/sh", "-c", "mkdir -p ~/notes/raw && printf '%s\\n' " + JSON.stringify(line) + " >> ~/notes/raw/inbox.md"])
+        noteSavedMsg = "Saved to ~/notes/raw/inbox.md"
+        query = ""
+    }
+
+    function runInstantSlash(cmdStr) {
+        if (cmdStr === "/overview") { closeDock(); openOverview() }
+        else if (cmdStr === "/lock") { closeDock(); openLock() }
+        else if (cmdStr === "/update") {
+            closeDock()
+            spawnCmd(["ghostty", "-e", "/bin/sh", "-c", "~/.local/bin/aur-safe"])
+        }
+    }
+
+    function activateItem(actionName) {
+        if (activeMode === "ask") { runAsk(); return }
+        if (activeMode === "shell") { runShellCmd(); return }
+        if (activeMode === "grab") { runGrabAsk(); return }
+
+        if (activeMode === "detect" && detectedInfo) {
+            spawnCmd(["wl-copy", detectedInfo.copyText || ""])
+            calcCopied = true
+            copiedResetTimer.restart()
+            return
+        }
+
+        if (activeMode === "note" && actionName === "inbox") {
+            saveQuickNote(activeFilter)
+            return
+        }
+
+        if (activeMode === "math") {
+            var typedVal = evalCalc(activeFilter)
+            if (typedVal !== "") {
+                spawnCmd(["wl-copy", typedVal])
+                mathCopied = true
+                copiedResetTimer.restart()
+            } else if (mathStrokes.length > 0) {
+                mathSolveDoodle()
+            }
+            return
+        }
+
+        if (items.length === 0) return
+        var idx = Math.max(0, Math.min(items.length - 1, selectedIndex))
+        var it = items[idx]
+
+        if (it.inboxText) {
+            saveQuickNote(it.inboxText)
+            return
+        }
+
+        if (activeMode === "brief" && it.briefUrl) {
+            closeDock()
+            spawnCmd(["xdg-open", it.briefUrl])
+            return
+        }
+
+        if (it.toplevel) {
+            var addr = String(it.toplevel.address || "")
+            if (addr && addr.indexOf("0x") !== 0) addr = "0x" + addr
+            if (actionName === "delete") {
+                if (addr) Hyprland.dispatch("hl.dsp.window.close({ window = 'address:" + addr + "' })")
+                return
+            }
+            closeDock()
+            if (addr) Hyprland.dispatch("hl.dsp.focus({ window = 'address:" + addr + "' })")
+            else if (it.toplevel.wayland) it.toplevel.wayland.activate()
+            return
+        }
+
+        if (activeMode === "vs" && it.info) {
+            closeDock()
+            spawnCmd(["code", "--profile", it.info])
+            return
+        }
+
+        if (activeMode === "cb" && it.rawItem) {
+            var fp = String(it.rawItem.filePath || "")
+            if (fp !== "" && fp !== "null") {
+                spawnCmd(["/bin/sh", "-c", "wl-copy < " + JSON.stringify(fp)])
+            } else {
+                spawnCmd(["wl-copy", String(it.rawItem.value || "")])
+            }
+            closeDock()
+            return
+        }
+
+        if (activeMode === "agy" && it.agyItem) {
+            var ag = it.agyItem
+            if (actionName === "delete" && ag.id !== "__new__") {
+                var delCmd = ag.source === "ask"
+                    ? ["env", "HOME=/home/kamils/.local/share/ask-home", "agy", "conversations", "clean", "--yes", ag.id]
+                    : ["agy", "conversations", "clean", "--yes", ag.id]
+                spawnCmd(delCmd)
+                agyReloadTimer.restart()
+                return
+            }
+            var agyTail = ag.id === "__new__" ? ["agy"] : ["agy", "--conversation", ag.id]
+            var launchCmd = ag.source === "ask"
+                ? ["ghostty", "--working-directory=" + ag.cwd, "-e", "env", "HOME=/home/kamils/.local/share/ask-home"].concat(agyTail)
+                : ["ghostty", "--working-directory=" + ag.cwd, "-e"].concat(agyTail)
+            closeDock()
+            spawnCmd(launchCmd)
+            return
+        }
+
+        if (it.wsName) {
+            var subcmd = actionName === "gh" ? "gh" : "open"
+            closeDock()
+            spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/workset", subcmd, it.wsName])
+            return
+        }
+
+        if (it.noteName) {
+            closeDock()
+            spawnCmd(["xdg-open", "obsidian://open?vault=notes&file=raw%2F" + encodeURIComponent(it.noteName)])
+            return
+        }
+
+        if (activeMode === "wp") {
+            if (actionName === "fav") {
+                if (it.wpPath) spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "fav", it.wpPath])
+                else spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "fav"])
+                wpReloadTimer.restart()
+                return
+            }
+            if (it.wpAction === "next") spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "next"])
+            else if (it.wpAction === "favCurrent") spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "fav"])
+            else if (it.wpAction === "toggle") spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "toggle"])
+            else if (it.wpAction === "cycleFolder") {
+                var fList = wpData.folders || ["all"]
+                var curF = wpData.folder || "all"
+                var nextF = fList[(fList.indexOf(curF) + 1) % fList.length]
+                spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "folder", nextF])
+            }
+            else if (it.wpAction === "set" && it.wpPath) spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "set", it.wpPath])
+            wpReloadTimer.restart()
+            return
+        }
+
+        if (it.appEntry) {
+            it.appEntry.execute()
+            closeDock()
+            return
+        }
+
+        if (it.calcValue) {
+            spawnCmd(["wl-copy", it.calcValue])
+            calcCopied = true
+            copiedResetTimer.restart()
+            return
+        }
+
+        if (it.cmdObj) {
+            if (it.cmdObj.cmd === "/grab") {
+                startGrabCapture()
+            } else if (it.cmdObj.instant) {
+                runInstantSlash(it.cmdObj.cmd)
+            } else {
+                query = it.cmdObj.cmd + (it.cmdObj.needsArg ? " " : "")
+                selectedIndex = 0
+                dockInput.forceActiveFocus()
+            }
+        }
+    }
+
+    Timer {
+        id: agyReloadTimer
+        interval: 250
+        onTriggered: agyProc.running = true
+    }
+
+    Timer {
+        id: wpRotateTimer
+        interval: 20 * 60 * 1000
+        running: true
+        repeat: true
+        onTriggered: dockScope.spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "tick"])
+    }
+
+    Timer {
+        id: wpReloadTimer
+        interval: 150
+        onTriggered: wpProc.running = true
+    }
+
+    // Bottom edge trigger strip on bottom-most monitor (eDP-1)
+    PanelWindow {
+        id: edgeTrigger
+        screen: dockScope.bottomScreen
+        visible: !dockScope.open
+        anchors { bottom: true; left: true; right: true }
+        margins { left: 80; right: 80 }
+        implicitHeight: 4
+        exclusionMode: ExclusionMode.Ignore
+        aboveWindows: true
+        color: "transparent"
+
+        Timer {
+            id: triggerDwell
+            interval: 55
+            onTriggered: dockScope.openDock("", true)
+        }
+
+        MouseArea {
+            anchors.fill: parent
+            hoverEnabled: true
+            onEntered: triggerDwell.start()
+            onExited: triggerDwell.stop()
+        }
+    }
+
+    // Floating command dock window (bottomScreen on edge-hover, focusedScreen on SUPER + /)
+    PanelWindow {
+        id: dockWin
+        screen: dockScope.targetScreen
+        visible: dockScope.open
+
+        anchors { top: true; bottom: true; left: true; right: true }
+        exclusionMode: ExclusionMode.Ignore
+        aboveWindows: true
+        focusable: true
+        color: "transparent"
+
+        MouseArea {
+            anchors.fill: parent
+            onClicked: dockScope.closeDock()
+        }
+
+        Item {
+            id: dockAnchor
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: dockScope.animOpen ? 16 : -28
+            opacity: dockScope.animOpen ? 1.0 : 0.0
+            width: Math.max(commandBar.width, resultCard.width)
+            height: commandBar.height + (resultCard.visible ? (resultCard.height + 10) : 0)
+
+            Behavior on anchors.bottomMargin { NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+            Behavior on opacity { NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+
+            Item {
+                id: hoverZone
+                anchors.fill: parent
+                anchors.margins: -36
+
+                HoverHandler {
+                    id: dockHover
+                    onHoveredChanged: {
+                        if (hovered) {
+                            leaveCloseTimer.stop()
+                        } else if (dockScope.openedByEdge && dockScope.query.trim() === "" && !dockScope.askLoading) {
+                            leaveCloseTimer.restart()
+                        }
+                    }
+                }
+            }
+
+            // Popup panel directly above the command box
+            GlassSurface {
+                id: resultCard
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: commandBar.top
+                anchors.bottomMargin: 10
+                width: dockScope.panelWidth
+                height: dockScope.panelHeight
+                visible: dockScope.panelHeight > 0
+                clip: true
+                auroraBorder: true
+                radius: Theme.radiusIsland
+
+                Behavior on width { NumberAnimation { duration: Theme.animSpring; easing.type: Easing.OutQuint } }
+                Behavior on height { NumberAnimation { duration: Theme.animSpring; easing.type: Easing.OutQuint } }
+
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: (mouse) => { mouse.accepted = true }
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: dockScope.activeMode === "vs"
+                    visible: active
+                    sourceComponent: DockVsGrid { dock: dockScope }
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: dockScope.activeMode === "ask" || dockScope.activeMode === "shell"
+                    visible: active
+                    sourceComponent: DockAskPanel { dock: dockScope }
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: dockScope.activeMode === "math"
+                    visible: active
+                    sourceComponent: DockMathPanel { dock: dockScope }
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: dockScope.activeMode === "grab"
+                    visible: active
+                    sourceComponent: DockGrabPanel { dock: dockScope }
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: dockScope.activeMode === "detect"
+                    visible: active
+                    sourceComponent: DockDetectorCard { dock: dockScope }
+                }
+
+                Loader {
+                    anchors.fill: parent
+                    active: dockScope.usesListPanel
+                    visible: active
+                    sourceComponent: DockListPanel { dock: dockScope }
+                }
+            }
+
+            // Bottom Command Box
+            GlassSurface {
+                id: commandBar
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.bottom: parent.bottom
+                width: Math.max(540, Math.min(dockScope.panelWidth, 640))
+                height: 48
+                auroraBorder: true
+                radius: Theme.radiusIsland
+
+                Behavior on width { NumberAnimation { duration: Theme.animSpring; easing.type: Easing.OutQuint } }
+
+                MouseArea {
+                    anchors.fill: parent
+                    onClicked: (mouse) => {
+                        mouse.accepted = true
+                        dockInput.forceActiveFocus()
+                    }
+                }
+
+                RowLayout {
+                    anchors.fill: parent
+                    anchors.leftMargin: 10
+                    anchors.rightMargin: 12
+                    spacing: 10
+
+                    Rectangle {
+                        implicitWidth: modeBadgeLbl.implicitWidth + 16
+                        implicitHeight: 28
+                        radius: Theme.radiusPill
+                        color: Theme.bgElevated
+                        border.width: 1
+                        border.color: {
+                            if (dockScope.activeMode === "detect" && dockScope.detectedInfo) return dockScope.detectedInfo.accent || Theme.cyan
+                            if (dockScope.activeMode === "vs" || dockScope.activeMode === "ask" || dockScope.activeMode === "math" || dockScope.activeMode === "grab") return Theme.cyan
+                            if (dockScope.activeMode === "cb" || dockScope.activeMode === "note" || dockScope.activeMode === "brief") return Theme.mint
+                            if (dockScope.activeMode === "agy" || dockScope.activeMode === "wp") return Theme.violet
+                            if (dockScope.activeMode === "ws" || dockScope.activeMode === "win" || dockScope.activeMode === "shell") return Theme.amber
+                            return Theme.borderSubtle
+                        }
+
+                        Text {
+                            id: modeBadgeLbl
+                            anchors.centerIn: parent
+                            text: {
+                                if (dockScope.activeMode === "detect" && dockScope.detectedInfo) return dockScope.detectedInfo.badge
+                                if (dockScope.activeMode === "grab") return "󰩭 grab"
+                                if (dockScope.activeMode === "vs") return "󰨞 vs"
+                                if (dockScope.activeMode === "cb") return "󰅌 cb"
+                                if (dockScope.activeMode === "agy") return "󰚩 agy"
+                                if (dockScope.activeMode === "ask") return "󰭹 ask"
+                                if (dockScope.activeMode === "math") return "󰃬 math"
+                                if (dockScope.activeMode === "brief") return "󰖟 brief"
+                                if (dockScope.activeMode === "win") return "󰖲 win"
+                                if (dockScope.activeMode === "shell") return "󰆍 sh"
+                                if (dockScope.activeMode === "ws") return "󰉋 ws"
+                                if (dockScope.activeMode === "note") return "󰠮 note"
+                                if (dockScope.activeMode === "wp") return "󰸉 wp"
+                                if (dockScope.activeMode === "apps") return "# app"
+                                if (dockScope.activeMode === "calc") return "= math"
+                                return "󰘳 cmd"
+                            }
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 12
+                            font.bold: true
+                            color: (dockScope.activeMode === "detect" && dockScope.detectedInfo) ? (dockScope.detectedInfo.accent || Theme.cyan) : Theme.cyan
+                        }
+                    }
+
+                    TextInput {
+                        id: dockInput
+                        Layout.fillWidth: true
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 14
+                        color: Theme.textPrimary
+                        text: dockScope.query
+                        onTextChanged: {
+                            dockScope.query = text
+                            dockScope.selectedIndex = 0
+                        }
+
+                        Keys.onEscapePressed: dockScope.closeDock()
+                        Keys.onReturnPressed: (ev) => {
+                            if ((ev.modifiers & Qt.ControlModifier) && dockScope.activeMode === "note") {
+                                dockScope.activateItem("inbox")
+                            } else {
+                                dockScope.activateItem("select")
+                            }
+                        }
+                        Keys.onUpPressed: {
+                            var step = dockScope.activeMode === "vs" ? dockScope.tileColumns : 1
+                            dockScope.selectedIndex = Math.max(0, dockScope.selectedIndex - step)
+                        }
+                        Keys.onDownPressed: {
+                            var step = dockScope.activeMode === "vs" ? dockScope.tileColumns : 1
+                            dockScope.selectedIndex = Math.min(Math.max(0, dockScope.items.length - 1), dockScope.selectedIndex + step)
+                        }
+                        Keys.onLeftPressed: (ev) => {
+                            if (dockScope.activeMode === "vs" && dockInput.cursorPosition === 0) {
+                                dockScope.selectedIndex = Math.max(0, dockScope.selectedIndex - 1)
+                                ev.accepted = true
+                            }
+                        }
+                        Keys.onRightPressed: (ev) => {
+                            if (dockScope.activeMode === "vs" && dockInput.cursorPosition === dockInput.text.length) {
+                                dockScope.selectedIndex = Math.min(Math.max(0, dockScope.items.length - 1), dockScope.selectedIndex + 1)
+                                ev.accepted = true
+                            }
+                        }
+                        Keys.onTabPressed: (ev) => {
+                            if (dockScope.activeMode === "idle") {
+                                dockScope.query = "/vs"
+                                ev.accepted = true
+                            } else if (dockScope.activeMode === "vs" && dockScope.activeFilter === "") {
+                                dockScope.query = "/cb"
+                                ev.accepted = true
+                            } else if (dockScope.activeMode === "cb" && dockScope.activeFilter === "") {
+                                dockScope.query = "/agy"
+                                ev.accepted = true
+                            } else if (dockScope.activeMode === "agy") {
+                                dockScope.agyTabIdx = (dockScope.agyTabIdx + 1) % 2
+                                dockScope.selectedIndex = 0
+                                ev.accepted = true
+                            } else if (dockScope.activeMode === "wp") {
+                                var fList2 = dockScope.wpData.folders || ["all"]
+                                var curF2 = dockScope.wpData.folder || "all"
+                                var nextF2 = fList2[(fList2.indexOf(curF2) + 1) % fList2.length]
+                                dockScope.spawnCmd(["python3", "/home/kamils/code/projects/rig/configs/bin/wallpaper-rotate", "folder", nextF2])
+                                wpReloadTimer.restart()
+                                ev.accepted = true
+                            } else if (dockScope.activeMode === "brief") {
+                                var order = ["all", "arch", "deepmind", "poe2"]
+                                var idx = order.indexOf(dockScope.briefSource)
+                                dockScope.briefSource = order[(idx + 1) % order.length]
+                                dockScope.selectedIndex = 0
+                                ev.accepted = true
+                            } else if (dockScope.activeMode === "commands" && dockScope.items.length > 0) {
+                                dockScope.activateItem("select")
+                                ev.accepted = true
+                            }
+                        }
+                        Keys.onPressed: (ev) => {
+                            if ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_Z && dockScope.activeMode === "math") {
+                                dockScope.mathUndo()
+                                ev.accepted = true
+                            } else if ((ev.modifiers & Qt.ControlModifier) && ev.key === Qt.Key_L && dockScope.activeMode === "math") {
+                                dockScope.mathClear()
+                                ev.accepted = true
+                            } else if ((ev.modifiers & Qt.AltModifier) && ev.key === Qt.Key_D && (dockScope.activeMode === "agy" || dockScope.activeMode === "win" || dockScope.activeMode === "search")) {
+                                dockScope.activateItem("delete")
+                                ev.accepted = true
+                            } else if ((ev.modifiers & Qt.AltModifier) && ev.key === Qt.Key_G && (dockScope.activeMode === "ws" || dockScope.activeMode === "search")) {
+                                dockScope.activateItem("gh")
+                                ev.accepted = true
+                            } else if ((ev.modifiers & Qt.AltModifier) && ev.key === Qt.Key_F && dockScope.activeMode === "wp") {
+                                dockScope.activateItem("fav")
+                                ev.accepted = true
+                            }
+                        }
+
+                        Text {
+                            anchors.fill: parent
+                            text: dockScope.noteSavedMsg !== ""
+                                ? dockScope.noteSavedMsg
+                                : "Type anything (apps, win, ws, notes, JWT, #hex, epoch) or /grab /vs /ask..."
+                            font.family: Theme.fontFamily
+                            font.pixelSize: 13
+                            color: dockScope.noteSavedMsg !== "" ? Theme.mint : Theme.textMuted
+                            elide: Text.ElideRight
+                            visible: parent.text.length === 0
+                        }
+                    }
+
+                    Text {
+                        text: "Esc"
+                        font.family: Theme.fontFamily
+                        font.pixelSize: 11
+                        color: Theme.textMuted
+                    }
+                }
+            }
+        }
+    }
+}
