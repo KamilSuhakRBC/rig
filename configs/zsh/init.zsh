@@ -9,6 +9,8 @@ export RIG_ROOT
 RIG_ROOT="$(cd "$(dirname "$_rig_init_file")/../.." && pwd)"
 unset _rig_init_file
 
+export EDITOR="helix"
+export VISUAL="helix"
 # Prevent Python virtualenv activate scripts from altering the prompt directly (Starship handles it)
 export VIRTUAL_ENV_DISABLE_PROMPT=1
 
@@ -187,7 +189,7 @@ alias hx='helix'
 
 # @cmd: rigedit — Open local, workspace, or shared Zsh profile in $EDITOR
 rigedit() {
-    local editor="${VISUAL:-${EDITOR:-micro}}"
+    local editor="${VISUAL:-${EDITOR:-helix}}"
     local target=""
     local arg="${1:-local}"
     case "$arg" in

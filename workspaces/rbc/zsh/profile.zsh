@@ -222,20 +222,95 @@ query($q: String!, $endCursor: String) {
     printf '%s\n' "$colorized"
 }
 
-clean-har() {
-  if [[ -z "$1" ]]; then
-    echo "Usage: clean-har <input.har> [output.json]" >&2
-    return 1
-  fi
-  local out="${2:-${1%.har}.clean.json}"
-  jq '[.log.entries[]
-    | select((.request.url | split("?")[0]) != "https://api-dev.dodgeoptify.com/portal/plants/users/roles")
-    | {
-        method: .request.method,
-        url: .request.url,
-        headers: (.request.headers | map(select(.name | ascii_downcase != "authorization"))),
-        payload: .request.postData.text,
-        status: .response.status,
-        response: .response.content.text
-      }]' "$1" > "$out" && echo "Wrote $out"
+clean-har () {
+    if [[ -z "$1" ]]; then
+        echo "Usage: clean-har <input.har> [output.json]" >&2
+        return 1
+    fi
+    local out="${2:-${1%.har}.clean.json}"
+    jq '
+      def parse_body:
+        . as $raw
+        | if type == "string" then (try fromjson catch $raw) else $raw end;
+
+      [.log.entries[]
+      | select((.request.url | split("?")[0]) != "https://api-dev.dodgeoptify.com/portal/plants/users/roles")
+      | {
+          method: .request.method,
+          url: .request.url,
+          headers: ((.request.headers // []) | map(select((.name | ascii_downcase) != "authorization"))),
+          payload: (.request.postData.text | parse_body),
+          status: .response.status,
+          response: (.response.content |
+            if .encoding == "base64" then
+              if ((.mimeType // "") | test("json|text|xml|javascript|form-urlencoded"; "i")) then
+                ((try (.text | @base64d) catch .text) | parse_body)
+              else
+                "[binary: \(.mimeType // "unknown")]"
+              end
+            else
+              (.text | parse_body)
+            end)
+        }]' "$1" > "$out" && echo "Wrote $out"
+}
+
+jzf() {
+  local file="$1"
+  [[ -f "$file" ]] || { echo "usage: jzf <file.json>" >&2; return 1; }
+
+  local path_json='[]'
+  local sel action line key next_path type header
+
+  while true; do
+    header=$(jq -rn --argjson p "$path_json" '
+      if ($p | length) == 0 then "."
+      else [$p[] | if type == "number" then "[\(.)]" else ".\(.)" end] | join("")
+      end
+    ')
+
+    sel=$({
+      [[ "$path_json" != "[]" ]] && printf '..\t(go up)\n'
+      jq -r --argjson p "$path_json" '
+        getpath($p) | to_entries[] |
+        "\(.key)\t\(.value | if type == "object" then "{...} (\(length) keys)" elif type == "array" then "[...] (\(length) items)" else tojson end)"
+      ' "$file"
+    } | fzf --ansi \
+            --delimiter=$'\t' \
+            --with-nth=1,2 \
+            --header="path: $header  |  enter: open  ctrl-o: print & exit  esc: quit" \
+            --expect=ctrl-o \
+            --preview="jq -C --argjson p '$path_json' --arg k {1} '
+              if \$k == \"..\" then getpath(\$p[:-1])
+              else getpath(\$p + [if (getpath(\$p) | type) == \"array\" then (\$k | tonumber) else \$k end])
+              end
+            ' \"$file\"" \
+            --preview-window='right:60%:wrap') || break
+
+    action="${sel%%$'\n'*}"
+    line="${sel#*$'\n'}"
+    key="${line%%$'\t'*}"
+    [[ -z "$key" ]] && break
+
+    if [[ "$key" == ".." ]]; then
+      path_json=$(jq -cn --argjson p "$path_json" '$p[0:-1]')
+      continue
+    fi
+
+    next_path=$(jq -c --argjson p "$path_json" --arg k "$key" '
+      $p + [if (getpath($p) | type) == "array" then ($k | tonumber) else $k end]
+    ' "$file")
+
+    if [[ "$action" == "ctrl-o" ]]; then
+      jq -C --argjson p "$next_path" 'getpath($p)' "$file"
+      return 0
+    fi
+
+    type=$(jq -r --argjson p "$next_path" 'getpath($p) | type' "$file")
+    if [[ "$type" == "object" || "$type" == "array" ]]; then
+      path_json="$next_path"
+    else
+      jq -C --argjson p "$next_path" 'getpath($p)' "$file"
+      return 0
+    fi
+  done
 }
